@@ -2,33 +2,110 @@
 
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 [![Built with Blood by @anomalyco](https://img.shields.io/badge/built%20with-Blood%20by%20%40anomalyco-e11d48.svg)](https://github.com/anomalyco/blood)
-[![Tests](https://img.shields.io/badge/tests-75%20passing-brightgreen.svg)](#tests)
+[![Tests](https://img.shields.io/badge/tests-75%20passing-brightgreen.svg)](#tests-and-fixture)
 [![Latest release](https://img.shields.io/github/v/release/ardakaano/kasap?color=2ea44f)](https://github.com/ardakaano/kasap/releases/latest)
 
-**The butcher for noisy context.** *Kasap* is Turkish for *butcher*: it trims the fat from noisy Markdown, HTML dumps, logs, and text before they reach an LLM — in one zero-dependency native binary, built with [Blood](https://blood-lang.org/) by [@anomalyco](https://github.com/anomalyco).
+**The butcher for noisy context.** *Kasap* is Turkish for *butcher*: it trims the fat from noisy Markdown, HTML dumps, logs, and text before they reach an LLM — in one zero-dependency native binary, written in [Blood](https://blood-lang.org/) by [@anomalyco](https://github.com/anomalyco).
 
-`kasap` is a small command-line filter that strips the parts of scraped pages and pasted documents that waste context tokens: images, base64 blobs, inline SVG, scripts, styles, HTML comments and tags, tracking links, and repeated nav/footer boilerplate. It runs locally, needs no network or API key, and reports real before/after statistics on demand.
+`kasap` is a small command-line filter for the step between “fetch the page” and “send it to the model”. It strips the parts of scraped pages and pasted documents that waste context tokens — images, base64 blobs, inline SVG, scripts, styles, HTML comments and tags, tracking links, and repeated nav/footer boilerplate — and reports exactly how much it saved. No network, no API key, no runtime.
 
-On the included 110 KB fixture it reduces the estimated token count from **27,562 to 5,830 (−78.8%)** in about **2 ms**.
+On the included 110 KB fixture it cuts estimated tokens from **27,562 to 5,830 (−78.8%)** in about **2 ms**.
 
-**Repository:** [github.com/ardakaano/kasap](https://github.com/ardakaano/kasap)
+> **Built with Blood, the early pre-alpha language from [@anomalyco](https://github.com/anomalyco).** See [Built with Blood](#built-with-blood-by-anomalyco-early-pre-alpha) below.
 
-> **Built with Blood, the early pre-alpha language from [@anomalyco](https://github.com/anomalyco).** See [Built with Blood by @anomalyco](#built-with-blood-by-anomalyco-early-pre-alpha) below.
+**Links:** [Releases](https://github.com/ardakaano/kasap/releases/latest) · [Source](https://github.com/ardakaano/kasap) · [Project page](https://ardakaanozcan.com/kasap/) · [Blood](https://blood-lang.org/) · [@anomalyco](https://github.com/anomalyco)
 
-## Why it exists
+## Contents
 
-Scraped documentation and pricing pages arrive bloated. A typical page copied into Markdown carries hundreds of image tags, data URIs, embedded styles and scripts, tracking parameters on every link, and the same navigation and footer blocks repeated after every section. None of that helps a model answer a question, but all of it is billed as input tokens and occupies context.
+- [Quick start](#quick-start)
+- [See it work](#see-it-work)
+- [Real benchmark](#real-benchmark)
+- [Why it exists](#why-it-exists)
+- [Usage](#usage)
+- [What the cleaning pipeline does](#what-the-cleaning-pipeline-does)
+- [Statistics format](#statistics-format)
+- [Built with Blood by @anomalyco](#built-with-blood-by-anomalyco-early-pre-alpha)
+- [Tests and fixture](#tests-and-fixture)
+- [Project layout](#project-layout)
+- [License](#license)
 
-`kasap` is the pre-processing step between "fetch the page" and "send it to the model":
+## Quick start
 
-- **Fast by default.** One pass per cleaning stage, compiled to native code, no regex engine or runtime packages.
-- **Safe to pipe.** Cleaned text goes to stdout; `--stats` goes only to stderr, so `kasap --stats page.md > clean.md` never mixes the two.
-- **Predictable rules.** Every transformation is explicit and covered by tests, so you can see exactly what was removed.
-- **Hard budget when you need one.** `--max-tokens N` truncates at a line boundary with a `[truncated]` marker.
+### Prebuilt binary — macOS 15+ on Apple Silicon
 
-### Why the name?
+The [latest release](https://github.com/ardakaano/kasap/releases/latest) ships a single 716 KB arm64 binary, `kasap-macos-arm64`, with a `SHA256SUMS.txt` checksum file.
 
-*Kasap* is Turkish for *butcher*. A good butcher trims the fat, not the cut — and that is exactly the job here. Your scraped page goes in loaded with tracking pixels, scripts, base64 blobs, and repeated menus; the useful content comes out on the other side, weighed and ready for the model. The name is a small joke with a serious point: token budgets are worth protecting.
+```sh
+curl -fsSL https://github.com/ardakaano/kasap/releases/latest/download/kasap-macos-arm64 -o kasap-macos-arm64
+curl -fsSL https://github.com/ardakaano/kasap/releases/latest/download/SHA256SUMS.txt -o SHA256SUMS.txt
+shasum -a 256 -c SHA256SUMS.txt
+chmod +x kasap-macos-arm64
+mv kasap-macos-arm64 kasap
+./kasap --version
+```
+
+On Linux, verify with `sha256sum -c SHA256SUMS.txt` instead. There is no prebuilt Linux binary yet; build it from source below. Then, optionally:
+
+```sh
+mkdir -p "$HOME/.local/bin"
+install -m 0755 ./kasap "$HOME/.local/bin/kasap"
+# or: install -m 0755 ./kasap /usr/local/bin/kasap
+```
+
+### From source
+
+Requirements: [Blood](https://blood-lang.org/) **0.0.26** (the compiler this project was built and tested with) and its host requirements — on macOS, Xcode Command Line Tools. `kasap` has no third-party package dependencies. Because Blood is pre-alpha, a newer or older compiler may need small source changes.
+
+```sh
+# 1. Install Blood if it is not already present
+curl -fsSL https://blood-lang.org/install.sh | sh
+export PATH="$HOME/.blood/bin:$PATH"
+blood --version
+
+# 2. From this repository's root
+blood test
+blood build
+
+# 3. Try it
+./kasap --stats ./fixtures/noisy_pricing.md > /dev/null
+```
+
+`blood build` writes the native executable to `./kasap`. The project entry is `kasap.main` in [`package.blood`](./package.blood); CLI flags and help are generated with Blood's `@derive(cli.Command)`.
+
+## See it work
+
+Input — 497 bytes of typical scraped page:
+
+```md
+# Pricing
+
+![Hero banner](hero.png)
+<div class="hero"><p>Plans that <strong>scale</strong> with you.</p></div>
+
+See the [full comparison](https://example.com/compare?utm_source=page).
+
+[Pricing](https://example.com/pricing?utm_source=nav) | [Docs](https://example.com/docs?utm_source=nav)
+[Pricing](https://example.com/pricing?utm_source=nav) | [Docs](https://example.com/docs?utm_source=nav)
+[Pricing](https://example.com/pricing?utm_source=nav) | [Docs](https://example.com/docs?utm_source=nav)
+```
+
+```sh
+kasap --stats pricing.md > pricing.clean.md
+```
+
+Output:
+
+```md
+# Pricing
+
+Plans that scale with you.
+
+See the full comparison.
+
+Pricing | Docs
+```
+
+`497 bytes / ~124 estimated tokens` becomes `80 bytes / ~20 estimated tokens`: **83.8% fewer tokens**, in 0.162 ms on the test machine. The image vanished, the HTML kept its readable text, the link lost its tracking URL, and the navigation repeated three times kept only its first line.
 
 ## Real benchmark
 
@@ -50,52 +127,23 @@ kasap stats
   time:   1.515 ms
 ```
 
-Measured on December 29, 2026, with `blood build` (Blood 0.0.26) on macOS arm64 (Apple Silicon). Size, character, line, token, and percentage figures are deterministic for this fixture and binary. Elapsed time varies by run and machine; elapsed time includes reading the input, cleaning, and writing the output.
+Measured on December 29, 2026, with `blood build` (Blood 0.0.26) on macOS arm64 (Apple Silicon). Size, character, line, token, and percentage figures are deterministic for this fixture and binary. Elapsed time varies by run and machine; it includes reading the input, cleaning, and writing the output.
 
-## Download a prebuilt release
+## Why it exists
 
-Every tagged release is published on the [GitHub Releases page](https://github.com/ardakaano/kasap/releases/latest).
+Scraped documentation and pricing pages arrive bloated. A typical page copied into Markdown carries hundreds of image tags, data URIs, embedded styles and scripts, tracking parameters on every link, and the same navigation and footer blocks repeated after every section. None of that helps a model answer a question, but all of it is billed as input tokens and occupies context.
 
-**macOS 15+ on Apple Silicon (arm64)** — single native binary, about 716 KB, no runtime dependencies beyond the OS:
+`kasap` is the pre-processing step between “fetch the page” and “send it to the model”:
 
-```sh
-curl -fsSL https://github.com/ardakaano/kasap/releases/latest/download/kasap-macos-arm64 -o kasap-macos-arm64
-curl -fsSL https://github.com/ardakaano/kasap/releases/latest/download/SHA256SUMS.txt -o SHA256SUMS.txt
-shasum -a 256 -c SHA256SUMS.txt
-chmod +x kasap-macos-arm64
-mv kasap-macos-arm64 kasap
-./kasap --version
-```
+- **Fast by default.** One pass per cleaning stage, compiled to native code, no regex engine or runtime packages.
+- **Safe to pipe.** Cleaned text goes to stdout; `--stats` goes only to stderr, so `kasap --stats page.md > clean.md` never mixes the two.
+- **Predictable rules.** Every transformation is explicit and covered by tests, so you can see exactly what was removed.
+- **Hard budget when you need one.** `--max-tokens N` truncates at a line boundary with a `[truncated]` marker.
+- **Yours to audit.** MIT licensed, no telemetry, no network calls, no hidden model.
 
-On Linux, verify the checksum with `sha256sum -c SHA256SUMS.txt`. No prebuilt Linux binary is published yet; build it from source below. Release assets are verified with `shasum -a 256 -c SHA256SUMS.txt` before upload, and the same command is a quick integrity check after download.
+### Why the name?
 
-## Install and build from source
-
-Requirements: Blood 0.0.26 (the compiler version this project was built and tested with) and its host requirements (on macOS, Xcode Command Line Tools). `kasap` has no third-party package dependencies. Because Blood is pre-alpha, a different compiler version may require small source changes.
-
-```sh
-# 1. Install Blood if it is not already present
-curl -fsSL https://blood-lang.org/install.sh | sh
-export PATH="$HOME/.blood/bin:$PATH"
-blood --version
-
-# 2. From this project's root: run tests and build the release binary
-blood test
-blood build
-
-# 3. Try it
-./kasap --stats ./fixtures/noisy_pricing.md > /dev/null
-```
-
-`blood build` writes the native executable to `./kasap`. To put it on your `PATH`:
-
-```sh
-mkdir -p "$HOME/.local/bin"
-install -m 0755 ./kasap "$HOME/.local/bin/kasap"
-# or: install -m 0755 ./kasap /usr/local/bin/kasap
-```
-
-The project entry is `kasap.main` in [`package.blood`](./package.blood); the CLI flags and help text are generated by Blood's `@derive(cli.Command)`.
+*Kasap* is Turkish for *butcher*. A good butcher trims the fat, not the cut — and that is exactly the job here. Your scraped page goes in loaded with tracking pixels, scripts, base64 blobs, and repeated menus; the useful content comes out on the other side, weighed and ready for the model. The name is a small joke with a serious point: token budgets are worth protecting.
 
 ## Usage
 
@@ -104,6 +152,21 @@ kasap [OPTIONS] [FILE]...
 ```
 
 With no `FILE`, or when a file operand is `-`, input is read from stdin. Multiple files are read in order and joined as one document, with a newline inserted only when the previous file did not end in one. Input must be valid UTF-8.
+
+### Options
+
+| Flag | Default | Description |
+| --- | --- | --- |
+| `-o, --output <PATH>` | stdout | Write cleaned text to `PATH` instead of stdout. Statistics still go to stderr. |
+| `--stats` | off | Print input/output bytes, characters, lines, estimated tokens, percentage saved, and elapsed time to **stderr**. |
+| `--keep-images` | off | Keep Markdown image syntax and image-only lines. |
+| `--keep-links` | off | Keep Markdown link URLs instead of reducing links to their labels. `utm_*` query parameters are still removed. |
+| `--[no-]dedupe` | dedupe on | Drop later occurrences of identical non-empty lines that appear 3 or more times. Use `--no-dedupe` to keep every occurrence. |
+| `--max-tokens <N>` | no cap | Hard cap on estimated output tokens. When truncation is needed, cut at a line boundary and append `[truncated]`. |
+| `-h, --help` | — | Print help. |
+| `-V, --version` | — | Print the version (`0.1.0`). |
+
+`--max-tokens` operates on the post-cleaning text. The estimate is `characters / 4` (integer division, so 4 characters ≈ 1 token). If the cleaned text already fits, nothing is added. If truncation is needed, the marker `[truncated]` plus its newline is counted against the cap; a cap of 0, 1, or 2 tokens cannot fit the marker, so such a truncating request produces empty output.
 
 ### Examples
 
@@ -130,21 +193,6 @@ kasap part1.md part2.md part3.md > combined.md
 printf '# Title\n\n![hero](hero.png)\n' | kasap -
 ```
 
-### Options
-
-| Flag | Default | Description |
-| --- | --- | --- |
-| `-o, --output <PATH>` | stdout | Write cleaned text to `PATH` instead of stdout. Statistics still go to stderr. |
-| `--stats` | off | Print input/output bytes, characters, lines, estimated tokens, percentage saved, and elapsed time to **stderr**. |
-| `--keep-images` | off | Keep Markdown image syntax and image-only lines. |
-| `--keep-links` | off | Keep Markdown link URLs instead of reducing links to their labels. `utm_*` query parameters are still removed. |
-| `--[no-]dedupe` | dedupe on | Drop later occurrences of identical non-empty lines that appear 3 or more times. Use `--no-dedupe` to keep every occurrence. |
-| `--max-tokens <N>` | no cap | Hard cap on estimated output tokens. When truncation is needed, cut at a line boundary and append `[truncated]`. |
-| `-h, --help` | — | Print help. |
-| `-V, --version` | — | Print the version (`0.1.0`). |
-
-`--max-tokens` operates on the post-cleaning text. The estimate is `characters / 4` (integer division, so 4 characters ≈ 1 token). If the cleaned text already fits, nothing is added. If truncation is needed, the marker `[truncated]` plus its newline is counted against the cap; a cap of 0, 1, or 2 tokens cannot fit the marker, so such a truncating request produces empty output.
-
 ## What the cleaning pipeline does
 
 Stages run in this order:
@@ -158,7 +206,7 @@ Stages run in this order:
    - Leaves generic angle brackets such as `Vec<T>`, comparisons such as `a < b`, unknown custom tags, and unclosed angle brackets alone.
 2. **Markdown images** (unless `--keep-images`)
    - Removes inline images `![alt](url)`, including images with titles, nested brackets in the alt text, and balanced parentheses in the URL.
-   - Removes image-only lines together with surrounding horizontal whitespace and their line break. Inline images are removed in place, leaving surrounding text.
+   - Removes image-only lines together with surrounding horizontal whitespace and their line break. A line holding two images and nothing else is also removed. Inline images are removed in place, leaving surrounding text.
 3. **Markdown links**
    - By default, rewrites `[label](url)` as `label`. Titles, nested brackets in labels, and balanced parentheses in URLs are handled.
    - With `--keep-links`, keeps `[label](url)`, but removes every query parameter whose name starts with `utm_` (case-insensitive). Other parameters, their order, and any `#fragment` are preserved. If all parameters are removed, the `?` is removed too. Angle-bracket destinations and optional titles are preserved.
@@ -172,7 +220,7 @@ Stages run in this order:
 
 ### What it does not do
 
-`kasap` is a text filter, not a Markdown renderer or an HTML parser. Link and image detection is syntax-based and does not skip fenced code blocks, so patterns inside code examples are cleaned too. Reference-style links (`[label][id]`), autolinks (`<https://...>`), and arbitrary custom HTML tags are left in place. Image links such as `[![alt](image.png)](url)` become an empty line when images are stripped. Input must already be valid UTF-8.
+`kasap` is a text filter, not a Markdown renderer or an HTML parser. Link and image detection is syntax-based and does not skip fenced code blocks, so patterns inside code examples are cleaned too. Reference-style links (`[label][id]`), autolinks (`<https://...>`), and arbitrary custom HTML tags are left in place. Image links such as `[![alt](image.png)](url)` become an empty line when images are stripped.
 
 ## Statistics format
 
@@ -187,34 +235,45 @@ Stages run in this order:
 | `saved` | Percentage reduction in estimated tokens and in bytes, shown to one decimal place. Negative values mean the output grew. Percentage is `n/a` for tokens when the input has 0 estimated tokens. |
 | `time` | Real elapsed wall time in milliseconds with three decimal places, covering input read, cleaning, and output write. |
 
-## Tests
+## Built with Blood by @anomalyco (early pre-alpha)
+
+Kasap is written entirely in [Blood](https://blood-lang.org/), the native, self-hosted programming language from [@anomalyco](https://github.com/anomalyco). It uses Blood's standard library only — no third-party packages — and leans on `@derive(cli.Command)` for the CLI, `std.sys` for files, stdin/stdout and stderr, and Blood's native test runner for the suite. Thank you to the Blood team for building a language that makes a tiny, fast native CLI this pleasant to write.
+
+Blood is **early pre-alpha**: its own documentation warns that it will change a lot and makes no backward-compatibility promises before 1.0. This project was written and tested against **Blood 0.0.26** (`blood 0.0.26 (#26b18274, store vintage #33f2e756)`). A newer or older Blood compiler may need source changes. Blood's compiler and standard library are MIT licensed; see the [@anomalyco/blood repository](https://github.com/anomalyco/blood) for its current status, supported platforms, and security notes. Kasap itself uses no cryptography, TLS, or network access.
+
+## Tests and fixture
 
 ```sh
-blood test
+blood test            # 75 tests
+blood test --release  # same suite, optimized
+blood check
+blood lint
 ```
 
-The suite in [`kasap_tests.blood`](./kasap_tests.blood) contains 75 tests covering every pipeline rule, CLI parsing (defaults, every flag, invalid values), Unicode character counts, line counts, stats formatting, empty and already-clean input, and in-memory end-to-end runs through stdin, `-o`, multiple files, and `-`. `blood check` and `blood lint` are also clean.
+The suite in [`kasap_tests.blood`](./kasap_tests.blood) contains 75 tests covering every pipeline rule, CLI parsing (defaults, every flag, invalid values), Unicode character counts, line counts, stats formatting, empty and already-clean input, and in-memory end-to-end runs through stdin, `-o`, multiple files, and `-`. `blood check` reports no errors and `blood lint` reports 0 findings.
 
-The fixture is plain Markdown and can be opened or edited directly: [`fixtures/noisy_pricing.md`](./fixtures/noisy_pricing.md). Its content is fictional (Brightstack Labs) and was assembled for this benchmark.
+The benchmark fixture is plain Markdown and can be opened or edited directly: [`fixtures/noisy_pricing.md`](./fixtures/noisy_pricing.md). Its content is fictional (Brightstack Labs), assembled to look like a real scraped pricing page. Regenerate the benchmark numbers on your machine with:
+
+```sh
+./kasap --stats ./fixtures/noisy_pricing.md > /dev/null
+```
 
 ## Project layout
 
 ```text
 .
-├── LICENSE
+├── LICENSE                  # MIT
 ├── README.md
-├── package.blood            # package manifest (no dependencies)
+├── package.blood            # package manifest: name, version, entry, no dependencies
 ├── main.blood               # CLI, cleaning pipeline, stats, entry point
 ├── kasap_tests.blood        # 75 unit and integration tests
 └── fixtures/
     └── noisy_pricing.md     # 110 KB realistic noisy scraped page
 ```
 
-## Built with Blood by @anomalyco (early pre-alpha)
+## Contributing
 
-Kasap is written entirely in [Blood](https://blood-lang.org/), the native, self-hosted programming language from [@anomalyco](https://github.com/anomalyco). Thank you to the Blood team for building a language that makes a tiny, fast native CLI this pleasant to write.
-
-Blood is **early pre-alpha**: its own documentation warns that it will change a lot and makes no backward-compatibility promises before 1.0. This project was written and tested against **Blood 0.0.26** (`blood 0.0.26 (#26b18274, store vintage #33f2e756)`). A newer or older Blood compiler may need source changes. Blood's compiler and standard library are MIT licensed; see the [@anomalyco/blood repository](https://github.com/anomalyco/blood) for its current status, supported platforms, and security notes. Kasap itself uses no cryptography, TLS, or network access.
+Issues and pull requests are welcome: [github.com/ardakaano/kasap/issues](https://github.com/ardakaano/kasap/issues). If you change cleaning behaviour, add a test to `kasap_tests.blood`, keep `blood check`, `blood lint`, and `blood test` clean, and update the README when a rule or flag changes. If Kasap saves you tokens, a star helps other people find it.
 
 ## License
 
