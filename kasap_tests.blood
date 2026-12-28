@@ -1,0 +1,520 @@
+/// Unit and integration tests for kasap's cleaning pipeline, CLI parser, stats, and I/O.
+namespace kasap.tests
+
+// ── Empty, clean, and already-normalized input ──────────────────────────────────────────────
+
+test "empty input stays empty" {
+    assert kasap.clean("") == ""
+}
+
+test "clean Markdown is left intact" {
+    let input = "# Pricing\n\nSimple, transparent plans for every team.\n\n- Starter: $0\n- Pro: $20\n"
+    assert kasap.clean(input) == input
+}
+
+test "clean input gets exactly one terminal newline" {
+    assert kasap.clean("plain text") == "plain text\n"
+    assert kasap.clean("plain text\n") == "plain text\n"
+}
+
+// ── Markdown images ─────────────────────────────────────────────────────────────────────────
+
+test "inline Markdown images are stripped" {
+    assert kasap.clean("Before ![chart](chart.png) after\n") == "Before  after\n"
+}
+
+test "image-only lines disappear together with their line break" {
+    assert kasap.clean("Intro\n![hero](hero.png)\nOutro\n") == "Intro\nOutro\n"
+    assert kasap.clean("Intro\n   ![hero](hero.png)  \nOutro\n") == "Intro\nOutro\n"
+    assert kasap.clean("![hero](hero.png)\nBody\n") == "Body\n"
+    assert kasap.clean("Intro\n![hero](hero.png)\n") == "Intro\n"
+    assert kasap.clean("![only](only.png)\n") == ""
+    assert kasap.clean("Intro\n![one](one.png)  ![two](two.png)\nOutro\n") == "Intro\nOutro\n"
+}
+
+test "mixed image and text lines are not treated as bare image lines" {
+    assert kasap.clean("![one](one.png) [docs](https://example.test)\n") == " docs\n"
+    assert kasap.clean("Text ![one](one.png) [docs](https://example.test)\n") == "Text  docs\n"
+    assert kasap.clean("![one](one.png) caption ![two](two.png)\n") == " caption\n"
+}
+
+test "image parser handles titles, nested brackets, and balanced URL parentheses" {
+    let input = "![a [nested] alt](https://cdn.test/img_(large).png \"A title\")\nBody\n"
+    assert kasap.clean(input) == "Body\n"
+}
+
+test "keep_images preserves Markdown image syntax" {
+    let opts = kasap.Options { keep_images: true }
+    let input = "Intro\n\n![hero](hero.png)\n\nOutro\n"
+    assert kasap.clean_with(input, opts) == input
+}
+
+test "linked images lose their image syntax and leave an empty line" {
+    assert kasap.clean("[![Logo](logo.png)](https://example.test/)\n") == "\n"
+}
+
+test "keep_images leaves a linked image inside a simplified link" {
+    let opts = kasap.Options { keep_images: true }
+    assert kasap.clean_with("[![Logo](logo.png)](https://example.test/)\n", opts) == "![Logo](logo.png)\n"
+}
+
+test "an exclamation mark without image syntax stays" {
+    assert kasap.clean("Wow! [docs](https://example.test) here\n") == "Wow! docs here\n"
+}
+
+// ── Base64 data URIs ────────────────────────────────────────────────────────────────────────
+
+test "inline base64 data URIs are stripped" {
+    assert kasap.clean("logo: data:image/png;base64,AAAA+/== done\n") == "logo:  done\n"
+}
+
+test "base64 data URIs are stripped case-insensitively and with extra media-type params" {
+    assert kasap.clean("DATA:IMAGE/SVG+XML;CHARSET=UTF-8;BASE64,PHN2Zz4= end\n") == " end\n"
+}
+
+test "base64 data URIs inside HTML attributes are stripped with their tag" {
+    let input = "<a href=\"data:text/plain;base64,SGVsbG8=\">Download</a>\n"
+    assert kasap.clean(input) == "Download\n"
+}
+
+test "data URIs that are not base64 are left alone" {
+    assert kasap.clean("data:text/plain,hello world\n") == "data:text/plain,hello world\n"
+}
+
+test "malformed base64 with no payload is left alone" {
+    assert kasap.clean("data:image/png;base64, next\n") == "data:image/png;base64, next\n"
+}
+
+// ── HTML comments, blocks, and tags ─────────────────────────────────────────────────────────
+
+test "HTML comments are removed, including multiline comments" {
+    assert kasap.clean("a<!-- hidden -->b\n") == "ab\n"
+    assert kasap.clean("A\n<!--\nhidden\nlines\n-->\nB\n") == "A\n\nB\n"
+}
+
+test "an unclosed HTML comment removes the rest of the input" {
+    assert kasap.clean("Keep\n<!-- never closed\nhidden\n") == "Keep\n"
+}
+
+test "script blocks are removed with their contents" {
+    let input = "A\n<script type=\"text/javascript\">\nvar x = 1 < 2;\n</script>\nB\n"
+    assert kasap.clean(input) == "A\n\nB\n"
+}
+
+test "style and svg blocks are removed case-insensitively" {
+    assert kasap.clean("Before <STYLE>.x { color: red; }</STYLE> after\n") == "Before  after\n"
+    let input = "Icon:\n<svg viewBox=\"0 0 10 10\"><path d=\"M0 0\"/></svg>\nDone\n"
+    assert kasap.clean(input) == "Icon:\n\nDone\n"
+}
+
+test "inline script blocks vanish without eating surrounding words" {
+    assert kasap.clean("Hello<script>alert(1)</script>world\n") == "Helloworld\n"
+}
+
+test "an unclosed script block removes the rest of the input" {
+    assert kasap.clean("Keep\n<script>alert(1)\nstill hidden\n") == "Keep\n"
+}
+
+test "self-closing noise blocks keep following content" {
+    assert kasap.clean("A<svg/><script/>B\n") == "AB\n"
+}
+
+test "a tag merely starting with a block name is not a noise block" {
+    assert kasap.clean("<scripture>text</scripture>\n") == "<scripture>text</scripture>\n"
+}
+
+test "ordinary HTML tags are stripped while readable text is kept" {
+    assert kasap.clean("<p>Hello <strong>world</strong>!</p>\n") == "Hello world!\n"
+    assert kasap.clean("<div><span>Alpha</span></div><div>Beta</div>\n") == "Alpha\nBeta\n"
+}
+
+test "br, br slash, and hr become line breaks" {
+    assert kasap.clean("one<br>two<br />three<hr>four\n") == "one\ntwo\nthree\nfour\n"
+}
+
+test "list and table cell closing tags become line boundaries" {
+    let input = "<ul><li>One</li><li>Two</li></ul><table><tr><td>A</td><td>B</td></tr></table>\n"
+    assert kasap.clean(input) == "One\nTwo\nA\nB\n"
+}
+
+test "tag attributes may contain a quoted greater-than sign" {
+    assert kasap.clean("<a title=\"a > b\" href=\"x\">Link</a>\n") == "Link\n"
+}
+
+test "doctype declarations are removed" {
+    assert kasap.clean("<!DOCTYPE html><p>Hi</p>\n") == "Hi\n"
+}
+
+test "generic angle brackets and comparisons are not HTML tags" {
+    assert kasap.clean("Use Vec<T> when a < b and c > d.\n") == "Use Vec<T> when a < b and c > d.\n"
+}
+
+test "unknown custom tags are left alone" {
+    assert kasap.clean("<custom-widget>text</custom-widget>\n") == "<custom-widget>text</custom-widget>\n"
+}
+
+test "a less-than sign that never closes a tag is preserved" {
+    assert kasap.clean("2 < 3 and <b still open\n") == "2 < 3 and <b still open\n"
+}
+
+// ── Markdown links ──────────────────────────────────────────────────────────────────────────
+
+test "links simplify to their labels by default" {
+    assert kasap.clean("See [pricing](https://example.test/pricing) today.\n") == "See pricing today.\n"
+}
+
+test "links with titles, nested brackets, and nested URL parentheses simplify cleanly" {
+    assert kasap.clean("[docs](https://example.test/docs \"Docs\")\n") == "docs\n"
+    assert kasap.clean("[a [b] c](https://example.test/a_(b))\n") == "a [b] c\n"
+}
+
+test "multiple links and link-like text are handled" {
+    assert kasap.clean("[one](https://a.test) and [two](https://b.test)\n") == "one and two\n"
+    assert kasap.clean("[not a link] and [also not a link] (parenthesis)\n") == "[not a link] and [also not a link] (parenthesis)\n"
+}
+
+test "keep_links keeps URLs but strips utm tracking parameters" {
+    let opts = kasap.Options { keep_links: true }
+    let input = "[pricing](https://example.test/pricing?utm_source=news&plan=pro&utm_medium=email#faq)\n"
+    assert kasap.clean_with(input, opts) == "[pricing](https://example.test/pricing?plan=pro#faq)\n"
+}
+
+test "keep_links removes the question mark when every parameter was tracking" {
+    let opts = kasap.Options { keep_links: true }
+    assert kasap.clean_with("[home](https://example.test/home?utm_source=x&utm_campaign=y)\n", opts)
+        == "[home](https://example.test/home)\n"
+    assert kasap.clean_with("[home](https://example.test/home?utm_source=x#top)\n", opts)
+        == "[home](https://example.test/home#top)\n"
+}
+
+test "keep_links leaves links without tracking parameters unchanged" {
+    let opts = kasap.Options { keep_links: true }
+    let input = "[docs](https://example.test/docs?lang=en&page=2#intro \"Docs\")\n"
+    assert kasap.clean_with(input, opts) == input
+}
+
+test "keep_links strips uppercase tracking names and keeps similar-looking names" {
+    let opts = kasap.Options { keep_links: true }
+    assert kasap.clean_with("[x](https://a.test/?UTM_SOURCE=1&utm=ok&myutm_source=ok)\n", opts)
+        == "[x](https://a.test/?utm=ok&myutm_source=ok)\n"
+}
+
+test "keep_links handles angle-bracket destinations and titles" {
+    let opts = kasap.Options { keep_links: true }
+    assert kasap.clean_with("[x](<https://a.test/a?utm_source=z&id=2> \"Title\")\n", opts)
+        == "[x](https://a.test/a?id=2 \"Title\")\n"
+}
+
+test "keep_links does not treat a question mark inside a fragment as a query" {
+    let opts = kasap.Options { keep_links: true }
+    let input = "[x](https://a.test/page#?utm_source=1)\n"
+    assert kasap.clean_with(input, opts) == input
+}
+
+test "keep_links does not rewrite Markdown image URLs" {
+    let opts = kasap.Options { keep_images: true, keep_links: true }
+    let input = "![alt](https://a.test/i.png?utm_source=1)\n"
+    assert kasap.clean_with(input, opts) == input
+}
+
+test "strip_utm removes empty query segments and handles multiple tracking params" {
+    assert kasap.strip_utm("https://a.test/?a=1&&utm_source=x&b=2&utm_medium=y") == "https://a.test/?a=1&b=2"
+    assert kasap.strip_utm("https://a.test/?utm_source=x") == "https://a.test/"
+    assert kasap.strip_utm("https://a.test/") == "https://a.test/"
+}
+
+// ── Whitespace and blank lines ──────────────────────────────────────────────────────────────
+
+test "trailing spaces and tabs are trimmed from every line" {
+    assert kasap.clean("a   \nb\t\t\nc \t \n") == "a\nb\nc\n"
+}
+
+test "CRLF input is normalized to LF" {
+    assert kasap.clean("a  \r\nb\r\n") == "a\nb\n"
+}
+
+test "three or more blank lines collapse to one blank line" {
+    assert kasap.clean("a\n\n\n\nb\n") == "a\n\nb\n"
+    assert kasap.clean("a\n\n\n\n\n\nb\n") == "a\n\nb\n"
+}
+
+test "one or two blank lines are preserved" {
+    assert kasap.clean("a\n\nb\n") == "a\n\nb\n"
+    assert kasap.clean("a\n\n\nb\n") == "a\n\n\nb\n"
+}
+
+test "whitespace-only runs count as blank lines" {
+    assert kasap.clean("a\n  \n\t\n   \nb\n") == "a\n\nb\n"
+}
+
+test "an all-blank input collapses to one blank line" {
+    assert kasap.clean("\n\n\n\n") == "\n"
+}
+
+// ── Repeated boilerplate dedupe ─────────────────────────────────────────────────────────────
+
+test "lines repeated three or more times keep only their first occurrence" {
+    let input = "Header\nNAV | Pricing\nBody one\nNAV | Pricing\nBody two\nNAV | Pricing\nFooter\n"
+    let want = "Header\nNAV | Pricing\nBody one\nBody two\nFooter\n"
+    assert kasap.clean(input) == want
+}
+
+test "lines repeated only twice are kept" {
+    let input = "Header\nDivider\nBody one\nDivider\nFooter\n"
+    assert kasap.clean(input) == input
+}
+
+test "dedupe can be disabled" {
+    let opts = kasap.Options { dedupe: false }
+    let input = "Header\nNAV | Pricing\nBody\nNAV | Pricing\nMore\nNAV | Pricing\nFooter\n"
+    assert kasap.clean_with(input, opts) == input
+}
+
+test "dedupe compares trailing-whitespace-trimmed lines" {
+    assert kasap.clean("Repeat  \nRepeat\nRepeat \t\n") == "Repeat\n"
+}
+
+test "dedupe is exact: leading indentation distinguishes lines" {
+    let input = "  Item\nItem\n  Item\n"
+    assert kasap.clean(input) == input
+}
+
+test "dedupe keeps the first boilerplate line and blank collapse then tidies its gaps" {
+    let input = "A\n\nNAV\n\nNAV\n\nNAV\n\nB\n"
+    // The first NAV survives; the blank gaps left by dropping the others form one run of five,
+    // which collapses to a single blank line.
+    assert kasap.clean(input) == "A\n\nNAV\n\nB\n"
+}
+
+// ── Max token cap ───────────────────────────────────────────────────────────────────────────
+
+test "max_tokens leaves text that already fits untouched" {
+    let opts = kasap.Options { max_tokens: .Some(10) }
+    let input = "one\ntwo\n"
+    assert kasap.clean_with(input, opts) == input
+}
+
+test "max_tokens truncates at a line boundary and appends the marker" {
+    // Eight 5-byte lines: 40 characters, 10 estimated tokens.
+    let text = "aaaa\nbbbb\ncccc\ndddd\neeee\nffff\ngggg\nhhhh\n"
+    assert kasap.estimate_tokens(kasap.count_chars(text)) == 10
+    assert kasap.truncate_to_tokens(text, 10) == text
+    assert kasap.truncate_to_tokens(text, 9) == "aaaa\nbbbb\ncccc\ndddd\n[truncated]\n"
+    assert kasap.truncate_to_tokens(text, 7) == "aaaa\nbbbb\ncccc\n[truncated]\n"
+    assert kasap.truncate_to_tokens(text, 6) == "aaaa\nbbbb\n[truncated]\n"
+    assert kasap.truncate_to_tokens(text, 5) == "aaaa\n[truncated]\n"
+    assert kasap.truncate_to_tokens(text, 4) == "[truncated]\n"
+}
+
+test "max_tokens output respects the cap and never leaves a partial line" {
+    let text = "aaaa\nbbbb\ncccc\ndddd\neeee\nffff\ngggg\nhhhh\n"
+    let cut = kasap.truncate_to_tokens(text, 7)
+    assert cut == "aaaa\nbbbb\ncccc\n[truncated]\n"
+    assert cut.len() <= 7 * 4
+    assert kasap.estimate_tokens(kasap.count_chars(cut)) <= 7
+    assert cut.ends_with("cccc\n[truncated]\n")
+    assert !cut.contains("ddd")
+    assert !cut.contains("eeee")
+}
+
+test "max_tokens tiny caps stay within the hard cap" {
+    let text = "aaaa\nbbbb\ncccc\ndddd\neeee\nffff\ngggg\nhhhh\n"
+    assert kasap.truncate_to_tokens(text, 0) == ""
+    assert kasap.truncate_to_tokens(text, 1) == ""
+    assert kasap.truncate_to_tokens(text, 2) == ""
+    assert kasap.truncate_to_tokens(text, 3) == "[truncated]\n"
+}
+
+test "max_tokens through clean_with applies after all cleaning" {
+    let input = "![image](x.png)\nalpha\n\n\n\nbeta\n\ngamma\n\ndelta\n"
+    // The bare image line goes first; the cleaned text is 26 characters, 6 estimated tokens.
+    let cleaned = "alpha\n\nbeta\n\ngamma\n\ndelta\n"
+    assert kasap.clean(input) == cleaned
+    assert kasap.clean_with(input, kasap.Options { max_tokens: .Some(6) }) == cleaned
+    let cut = kasap.clean_with(input, kasap.Options { max_tokens: .Some(5) })
+    assert cut == kasap.truncate_to_tokens(cleaned, 5)
+    assert cut == "alpha\n\n[truncated]\n"
+    assert cut.len() <= 5 * 4
+    assert kasap.estimate_tokens(kasap.count_chars(cut)) <= 5
+}
+
+// ── Character, line, and stats accounting ───────────────────────────────────────────────────
+
+test "count_chars counts Unicode scalars rather than bytes" {
+    assert kasap.count_chars("abc") == 3
+    assert kasap.count_chars("hé😊") == 3
+    assert "hé😊".len() == 7
+    assert kasap.count_chars("") == 0
+}
+
+test "count_lines counts logical lines" {
+    assert kasap.count_lines("") == 0
+    assert kasap.count_lines("a") == 1
+    assert kasap.count_lines("a\n") == 1
+    assert kasap.count_lines("a\nb") == 2
+    assert kasap.count_lines("\n\n") == 2
+}
+
+test "stats_report renders every required field" {
+    let got = kasap.stats_report("abcd\n", "abcd\n", 12_000_000)
+    let want = "kasap stats\n  input:  5 bytes, 5 chars, 1 lines, ~1 tokens\n  output: 5 bytes, 5 chars, 1 lines, ~1 tokens\n  saved:  0.0% tokens (0), 0.0% bytes\n  time:   12.000 ms\n"
+    assert got == want
+}
+
+test "stats_report computes token and byte savings" {
+    let input = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\n"
+    let output = "aaaaaaaaaaaaaaaaaaaa\n"
+    let got = kasap.stats_report(input, output, 7_000_000)
+    assert got.contains("input:  41 bytes, 41 chars, 1 lines, ~10 tokens")
+    assert got.contains("output: 21 bytes, 21 chars, 1 lines, ~5 tokens")
+    assert got.contains("saved:  50.0% tokens (5), 48.7% bytes")
+    assert got.contains("time:   7.000 ms")
+}
+
+test "stats_report handles zero-token input, output growth, and sub-millisecond times" {
+    let tiny = kasap.stats_report("abc", "a", 0)
+    assert tiny.contains("saved:  n/a tokens (0), 66.6% bytes")
+    let grew = kasap.stats_report("abcd", "abcdefgh", 1_000_000)
+    assert grew.contains("saved:  -100.0% tokens (-1), -100.0% bytes")
+    let fast = kasap.stats_report("abcd", "abcd", 452_000)
+    assert fast.contains("time:   0.452 ms\n")
+    let slower = kasap.stats_report("abcd", "abcd", 8_007_000)
+    assert slower.contains("time:   8.007 ms\n")
+}
+
+// ── CLI parsing ─────────────────────────────────────────────────────────────────────────────
+
+test "CLI defaults and positional files parse" {
+    let a = cli.parse<kasap.Args>(["page.md", "second.md"])?
+    assert a.output is .None
+    assert !a.stats
+    assert !a.keep_images
+    assert !a.keep_links
+    assert a.dedupe
+    assert a.max_tokens is .None
+    assert a.files.len() == 2
+    assert a.files[0] == "page.md" && a.files[1] == "second.md"
+}
+
+test "every CLI flag parses" {
+    let a = cli.parse<kasap.Args>([
+        "-o", "clean.txt",
+        "--stats",
+        "--keep-images",
+        "--keep-links",
+        "--no-dedupe",
+        "--max-tokens", "120",
+        "a.md", "b.md",
+    ])?
+    assert a.output is .Some(path) && path == "clean.txt"
+    assert a.stats
+    assert a.keep_images
+    assert a.keep_links
+    assert !a.dedupe
+    assert a.max_tokens is .Some(120)
+    assert a.files == ["a.md", "b.md"]
+}
+
+test "--dedupe and --output=path forms parse" {
+    let a = cli.parse<kasap.Args>(["--dedupe", "--output=out.md", "--max-tokens=9", "in.md"])?
+    assert a.dedupe
+    assert a.output is .Some(path) && path == "out.md"
+    assert a.max_tokens is .Some(9)
+}
+
+test "an invalid max-tokens value is refused as a usage error" {
+    let refused: bool = try {
+        let _ = cli.parse<kasap.Args>(["--max-tokens", "nope"])?
+        false
+    } catch {
+        cli.Usage { .. } => true,
+    }
+    assert refused
+}
+
+test "an unknown flag is refused as a usage error" {
+    let refused: bool = try {
+        let _ = cli.parse<kasap.Args>(["--definitely-not-a-flag"])?
+        false
+    } catch {
+        cli.Usage { .. } => true,
+    }
+    assert refused
+}
+
+// ── End-to-end cleaning and CLI I/O ─────────────────────────────────────────────────────────
+
+test "full pipeline removes every category of noise in one pass" {
+    let nav = "[Pricing](https://example.test/pricing?utm_source=nav) | [Docs](https://example.test/docs?utm_source=nav)\n"
+    let input = std.text.Builder.new()
+    input.push_str("# Pricing\n\n")
+    input.push_str(nav)
+    input.push_str("<!-- page template starts -->\n")
+    input.push_str("<style>.hero { background: url(data:image/png;base64,AAAA); }</style>\n")
+    input.push_str("<svg viewBox=\"0 0 100 100\"><circle cx=\"50\" cy=\"50\" r=\"40\"/></svg>\n")
+    input.push_str("<div class=\"hero\"><p>Plans that <strong>scale</strong> with you.</p></div>\n")
+    input.push_str("![Hero banner](https://cdn.test/hero.png)\n")
+    input.push_str("<script>window.track(\"pricing\");</script>\n")
+    input.push_str("\n\n\n\n")
+    input.push_str("## Plans\n\n")
+    input.push_str("| Plan | Price |\n| --- | --- |\n| Starter | $0 |   \n| Pro | $20 |\n\n")
+    input.push_str("Read the [full comparison](https://example.test/compare?utm_campaign=spring&utm_source=page&view=table).  \n")
+    input.push_str("<script>window.track(\"read\");</script>\n")
+    input.push_str(nav)
+    input.push_str("[Get started](https://example.test/signup?plan=pro&utm_medium=cta)\n\n")
+    input.push_str("![Footer logo](footer.png)\n")
+    input.push_str(nav)
+    input.push_str("<footer>(c) Example Corp</footer>\n")
+    let want = std.text.Builder.new()
+    want.push_str("# Pricing\n\n")
+    want.push_str("Pricing | Docs\n\n")
+    want.push_str("Plans that scale with you.\n\n")
+    want.push_str("## Plans\n\n")
+    want.push_str("| Plan | Price |\n| --- | --- |\n| Starter | $0 |\n| Pro | $20 |\n\n")
+    want.push_str("Read the full comparison.\n\n")
+    want.push_str("Get started\n\n")
+    want.push_str("(c) Example Corp\n")
+    assert kasap.clean(input.finish()) == want.finish()
+}
+
+test "run_cli reads stdin, writes stdout, and sends stats only to stderr" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Clock.Fixed } {
+        std.sys.Stdio.Capture.feed_text("Hello [world](https://example.test/?utm_source=x)!![x](y.png)\n")
+        let args = kasap.Args { stats: true, files: [] }
+        assert kasap.run_cli(args)? == 0
+        assert std.sys.Stdio.Capture.stdout_text()? == "Hello world!\n"
+        let err = std.sys.Stdio.Capture.stderr_text()?
+        assert err.starts_with("kasap stats\n")
+        assert err.contains("input:  62 bytes")
+        assert err.contains("time:   0.000 ms\n")
+    }
+}
+
+test "run_cli reads files and writes with -o" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Clock.Fixed } {
+        std.sys.write_text("in.md", "A [link](https://example.test/?utm_source=x) ![img](i.png)  \n")?
+        let args = kasap.Args { output: .Some("out.md"), files: ["in.md"] }
+        assert kasap.run_cli(args)? == 0
+        assert std.sys.Stdio.Capture.stdout_text()? == ""
+        assert std.sys.Fs.read_text("out.md")? == "A link\n"
+    }
+}
+
+test "run_cli concatenates multiple files with a separating newline" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Clock.Fixed } {
+        std.sys.write_text("a.md", "One")?
+        std.sys.write_text("b.md", "Two")?
+        let args = kasap.Args { files: ["a.md", "b.md"] }
+        assert kasap.run_cli(args)? == 0
+        assert std.sys.Stdio.Capture.stdout_text()? == "One\nTwo\n"
+    }
+}
+
+test "run_cli treats a dash file operand as stdin" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Clock.Fixed } {
+        std.sys.Stdio.Capture.feed_text("Piped [text](https://example.test)\n")
+        let args = kasap.Args { files: ["-"] }
+        assert kasap.run_cli(args)? == 0
+        assert std.sys.Stdio.Capture.stdout_text()? == "Piped text\n"
+    }
+}
