@@ -3,6 +3,7 @@
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 [![Built with Blood by @anomalyco](https://img.shields.io/badge/built%20with-Blood%20by%20%40anomalyco-e11d48.svg)](https://github.com/anomalyco/blood)
 [![Tests](https://img.shields.io/badge/tests-75%20passing-brightgreen.svg)](#tests)
+[![Latest release](https://img.shields.io/github/v/release/ardakaano/kasap?color=2ea44f)](https://github.com/ardakaano/kasap/releases/latest)
 
 **The butcher for noisy context.** *Kasap* is Turkish for *butcher*: it trims the fat from noisy Markdown, HTML dumps, logs, and text before they reach an LLM — in one zero-dependency native binary, built with [Blood](https://blood-lang.org/) by [@anomalyco](https://github.com/anomalyco).
 
@@ -51,7 +52,24 @@ kasap stats
 
 Measured on December 29, 2026, with `blood build` (Blood 0.0.26) on macOS arm64 (Apple Silicon). Size, character, line, token, and percentage figures are deterministic for this fixture and binary. Elapsed time varies by run and machine; elapsed time includes reading the input, cleaning, and writing the output.
 
-## Install and build
+## Download a prebuilt release
+
+Every tagged release is published on the [GitHub Releases page](https://github.com/ardakaano/kasap/releases/latest).
+
+**macOS 15+ on Apple Silicon (arm64)** — single native binary, about 716 KB, no runtime dependencies beyond the OS:
+
+```sh
+curl -fsSL https://github.com/ardakaano/kasap/releases/latest/download/kasap-macos-arm64 -o kasap-macos-arm64
+curl -fsSL https://github.com/ardakaano/kasap/releases/latest/download/SHA256SUMS.txt -o SHA256SUMS.txt
+shasum -a 256 -c SHA256SUMS.txt
+chmod +x kasap-macos-arm64
+mv kasap-macos-arm64 kasap
+./kasap --version
+```
+
+On Linux, verify the checksum with `sha256sum -c SHA256SUMS.txt`. No prebuilt Linux binary is published yet; build it from source below. Release assets are verified with `shasum -a 256 -c SHA256SUMS.txt` before upload, and the same command is a quick integrity check after download.
+
+## Install and build from source
 
 Requirements: Blood 0.0.26 (the compiler version this project was built and tested with) and its host requirements (on macOS, Xcode Command Line Tools). `kasap` has no third-party package dependencies. Because Blood is pre-alpha, a different compiler version may require small source changes.
 
