@@ -4,6 +4,7 @@
 [![Built with Blood by @anomalyco](https://img.shields.io/badge/built%20with-Blood%20by%20%40anomalyco-e11d48.svg)](https://github.com/anomalyco/blood)
 [![Tests](https://img.shields.io/badge/tests-75%20passing-brightgreen.svg)](#tests-and-fixture)
 [![Latest release](https://img.shields.io/github/v/release/ardakaano/kasap?color=2ea44f)](https://github.com/ardakaano/kasap/releases/latest)
+[![BloodPkg](https://bloodpkg.org/badge/ardakaano/kasap.svg)](https://bloodpkg.org/pkg/ardakaano/kasap/)
 
 **The butcher for noisy context.** *Kasap* is Turkish for *butcher*: it trims the fat from noisy Markdown, HTML dumps, logs, and text before they reach an LLM — in one zero-dependency native binary, written in [Blood](https://blood-lang.org/) by [@anomalyco](https://github.com/anomalyco).
 
