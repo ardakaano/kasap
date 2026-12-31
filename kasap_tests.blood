@@ -518,3 +518,307 @@ test "run_cli treats a dash file operand as stdin" {
         assert std.sys.Stdio.Capture.stdout_text()? == "Piped text\n"
     }
 }
+
+// ── MCP server mode ──────────────────────────────────────────────────────────────────────────
+
+test "mcp subcommand is recognised from argv and nothing else is stolen" {
+    assert kasap.is_mcp_invocation(["mcp"])
+    assert kasap.is_mcp_invocation(["mcp", "--anything"])
+    assert !kasap.is_mcp_invocation([])
+    assert !kasap.is_mcp_invocation(["file.md"])
+    assert !kasap.is_mcp_invocation(["--stats", "mcp"])
+}
+
+test "initialize answers with a version, tool capability and server info" {
+    provide { std.sys.Process.Test, std.sys.Clock.Fixed } {
+        let line = kasap.mcp_handle_message(
+            "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2024-11-05\"}}")
+        assert line.starts_with("{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{")
+        assert line.contains("\"protocolVersion\":\"2024-11-05\"")
+        assert line.contains("\"capabilities\":{\"tools\":{\"listChanged\":false}}")
+        assert line.contains("\"serverInfo\":{\"name\":\"kasap\",\"version\":\"")
+    }
+}
+
+test "initialize echoes a newer protocol version the client asks for" {
+    provide { std.sys.Process.Test, std.sys.Clock.Fixed } {
+        let line = kasap.mcp_handle_message(
+            "{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-06-18\"}}")
+        assert line.contains("\"protocolVersion\":\"2025-06-18\"")
+    }
+}
+
+test "initialize without params falls back to this server's protocol version" {
+    provide { std.sys.Process.Test, std.sys.Clock.Fixed } {
+        let line = kasap.mcp_handle_message("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\"}")
+        assert line.contains("\"protocolVersion\":\"2024-11-05\"")
+    }
+}
+
+test "notifications get no reply at all" {
+    provide { std.sys.Process.Test, std.sys.Clock.Fixed } {
+        assert kasap.mcp_handle_message("{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}") == ""
+        assert kasap.mcp_handle_message("{\"jsonrpc\":\"2.0\",\"method\":\"notifications/cancelled\",\"params\":{}}") == ""
+        assert kasap.mcp_handle_message("") == ""
+        assert kasap.mcp_handle_message("   ") == ""
+    }
+}
+
+test "ping answers with an empty result" {
+    provide { std.sys.Process.Test, std.sys.Clock.Fixed } {
+        assert kasap.mcp_handle_message("{\"jsonrpc\":\"2.0\",\"id\":9,\"method\":\"ping\"}")
+            == "{\"jsonrpc\":\"2.0\",\"id\":9,\"result\":{}}\n"
+    }
+}
+
+test "tools/list advertises both tools with their required arguments" {
+    provide { std.sys.Process.Test, std.sys.Clock.Fixed } {
+        let line = kasap.mcp_handle_message("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/list\"}")
+        assert line.contains("\"name\":\"clean\"")
+        assert line.contains("\"name\":\"fetch_clean\"")
+        assert line.contains("\"required\":[\"text\"]")
+        assert line.contains("\"required\":[\"url\"]")
+        assert line.contains("\"keep_images\"")
+        assert line.contains("\"keep_links\"")
+        assert line.contains("\"dedupe\"")
+        assert line.contains("\"max_tokens\"")
+    }
+}
+
+test "an unknown method is answered with -32601 and the method name" {
+    provide { std.sys.Process.Test, std.sys.Clock.Fixed } {
+        let line = kasap.mcp_handle_message("{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"resources/list\"}")
+        assert line.contains("\"error\":{\"code\":-32601")
+        assert line.contains("unknown method: resources/list")
+    }
+}
+
+test "an unknown tool is answered with -32602" {
+    provide { std.sys.Process.Test, std.sys.Clock.Fixed } {
+        let line = kasap.mcp_handle_message(
+            "{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"tools/call\",\"params\":{\"name\":\"shred\",\"arguments\":{}}}")
+        assert line.contains("\"error\":{\"code\":-32602")
+        assert line.contains("unknown tool: shred")
+    }
+}
+
+test "a line that is not JSON is answered with a -32700 parse error and a null id" {
+    provide { std.sys.Process.Test, std.sys.Clock.Fixed } {
+        let line = kasap.mcp_handle_message("{not json")
+        assert line.contains("\"id\":null")
+        assert line.contains("\"error\":{\"code\":-32700")
+    }
+}
+
+test "a string id is echoed back with its quotes intact" {
+    provide { std.sys.Process.Test, std.sys.Clock.Fixed } {
+        let line = kasap.mcp_handle_message("{\"jsonrpc\":\"2.0\",\"id\":\"abc-1\",\"method\":\"ping\"}")
+        assert line.contains("\"id\":\"abc-1\"")
+    }
+}
+
+test "clean returns the cleaned text, a stats line and structured stats" {
+    provide { std.sys.Process.Test, std.sys.Clock.Fixed } {
+        let input = "# Pricing\n\n<script>window.track(1);</script>\n![Hero](hero.png)\n[Plan](https://example.test/p?utm_source=nav)\n"
+        let line = kasap.mcp_handle_message(
+            "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"clean\",\"arguments\":{\"text\":\"# Pricing\\n\\n<script>window.track(1);</script>\\n![Hero](hero.png)\\n[Plan](https://example.test/p?utm_source=nav)\\n\"}}}")
+        assert line.contains("\"isError\":false")
+        assert line.contains("\"text\":\"# Pricing\\n\\n\\nPlan\\n\"")
+        assert line.contains("\"structuredContent\":{\"chars_before\":")
+        assert line.contains("\"saved_percent\":")
+        assert line.contains("\"ms\":")
+        assert input.len() > 0
+    }
+}
+
+test "clean honours keep_links, keep_images, dedupe and max_tokens" {
+    provide { std.sys.Process.Test, std.sys.Clock.Fixed } {
+        let text = "![Hero](hero.png)\n[Plan](https://example.test/p)\nRepeat\nRepeat\nRepeat\nRepeat\n"
+        let kept = kasap.mcp_handle_message(
+            "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"clean\",\"arguments\":{\"text\":\"![Hero](hero.png)\\n[Plan](https://example.test/p)\\nRepeat\\nRepeat\\nRepeat\\nRepeat\\n\",\"keep_images\":true,\"keep_links\":true}}}")
+        assert kept.contains("![Hero](hero.png)")
+        assert kept.contains("(https://example.test/p)")
+        assert kept.contains("Repeat")
+        let capped = kasap.mcp_handle_message(
+            "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"clean\",\"arguments\":{\"text\":\"alpha beta gamma delta epsilon zeta eta theta iota kappa lambda mu nu xi omicron pi rho sigma tau\\n\",\"max_tokens\":4}}}")
+        assert capped.contains("[truncated]")
+        let stripped = kasap.mcp_handle_message(
+            "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"clean\",\"arguments\":{\"text\":\"![Hero](hero.png)\\nBody\\n\",\"keep_images\":false}}}")
+        assert !stripped.contains("hero.png")
+        let deduped = kasap.mcp_handle_message(
+            "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"tools/call\",\"params\":{\"name\":\"clean\",\"arguments\":{\"text\":\"Same\\nSame\\nSame\\nSame\\nUnique\\n\",\"dedupe\":true}}}")
+        assert deduped.contains("Unique")
+        assert text.len() > 0
+    }
+}
+
+test "clean refuses an empty text argument with an isError result, not a protocol error" {
+    provide { std.sys.Process.Test, std.sys.Clock.Fixed } {
+        let line = kasap.mcp_handle_message(
+            "{\"jsonrpc\":\"2.0\",\"id\":6,\"method\":\"tools/call\",\"params\":{\"name\":\"clean\",\"arguments\":{}}}")
+        assert line.contains("\"isError\":true")
+        assert line.contains("clean needs a non-empty")
+        assert !line.contains("\"error\":")
+    }
+}
+
+test "clean tolerates a missing arguments object" {
+    provide { std.sys.Process.Test, std.sys.Clock.Fixed } {
+        let line = kasap.mcp_handle_message(
+            "{\"jsonrpc\":\"2.0\",\"id\":8,\"method\":\"tools/call\",\"params\":{\"name\":\"clean\"}}")
+        assert line.contains("\"isError\":true")
+    }
+}
+
+test "stats numbers never go negative and match the estimate" {
+    let st = kasap.clean_stats("0123456789", "01234", 2_500_000)
+    assert st.chars_before == 10
+    assert st.chars_after == 5
+    assert st.tokens_before == 2
+    assert st.tokens_after == 1
+    assert st.tokens_saved == 1
+    assert st.bytes_saved == 5
+    assert st.ms == 2
+    let grown = kasap.clean_stats("abc", "abcdef", 0)
+    assert grown.tokens_saved == 0
+    assert grown.bytes_saved == 0
+    assert kasap.saved_tenths(grown) == 0
+}
+
+test "saved percent renders as a JSON number with one decimal" {
+    let st = kasap.clean_stats("0123456789abcdefghij", "01234", 0)
+    assert kasap.mcp_stats_json(st).contains("\"saved_percent\":80.0")
+}
+
+// ── fetch_clean: URL gate, curl argv, and every failure branch ───────────────────────────────
+
+test "only http and https urls pass the gate" {
+    assert kasap.mcp_url_problem("https://example.test/page") == ""
+    assert kasap.mcp_url_problem("http://example.test/page") == ""
+    assert kasap.mcp_url_problem("HTTP://example.test/page") == ""
+    assert kasap.mcp_url_problem("") == "url is empty"
+    assert kasap.mcp_url_problem("ftp://example.test/page").contains("only http:// and https://")
+    assert kasap.mcp_url_problem("file:///etc/passwd").contains("only http:// and https://")
+    assert kasap.mcp_url_problem("example.test").contains("only http:// and https://")
+    assert kasap.mcp_url_problem("https://example.test/a b").contains("whitespace")
+    assert kasap.mcp_url_problem("https://example.test/\n--evil").contains("whitespace")
+}
+
+test "the curl argv pins the protocol, the timeout and the size cap" {
+    let argv = kasap.mcp_fetch_argv("https://example.test/page")
+    assert argv[0] == "curl"
+    assert argv.contains("--max-time")
+    assert argv.contains("20")
+    assert argv.contains("--max-filesize")
+    assert argv.contains("2000000")
+    assert argv.contains("--proto")
+    assert argv.contains("=http,https")
+    assert argv[argv.len() - 1] == "https://example.test/page"
+    assert argv[argv.len() - 2] == "--"
+    let joined = std.text.join(argv, " ")
+    assert !joined.contains("-o ")
+    assert !joined.contains("|")
+}
+
+test "fetch_clean reports a timeout as an isError result" {
+    let payload = kasap.mcp_fetch_payload("https://example.test/", 0, "<h1>x</h1>", "",
+        true, 0, kasap.Options {})
+    assert payload.contains("\"isError\":true")
+    assert payload.contains("timed out after 20 s")
+}
+
+test "fetch_clean reports a non-zero curl exit with its first stderr line" {
+    let payload = kasap.mcp_fetch_payload("https://example.test/", 6, "", "curl: (6) Could not resolve host: example.test\nmore noise\n",
+        false, 0, kasap.Options {})
+    assert payload.contains("\"isError\":true")
+    assert payload.contains("curl exited with code 6")
+    assert payload.contains("Could not resolve host")
+    assert !payload.contains("more noise")
+}
+
+test "fetch_clean reports an empty body instead of an empty answer" {
+    let payload = kasap.mcp_fetch_payload("https://example.test/", 0, "", "", false, 0, kasap.Options {})
+    assert payload.contains("\"isError\":true")
+    assert payload.contains("empty body")
+}
+
+test "fetch_clean cleans the fetched page and reports the savings" {
+    let body = "<html><head><style>.a{}</style></head><body><p>Hello <strong>world</strong></p><script>track()</script></body></html>"
+    let payload = kasap.mcp_fetch_payload("https://example.test/", 0, body, "", false, 3_000_000, kasap.Options {})
+    assert payload.contains("\"isError\":false")
+    assert payload.contains("Hello world")
+    assert !payload.contains("track()")
+    assert payload.contains("\"structuredContent\"")
+    assert payload.contains("\"ms\":3")
+}
+
+test "fetch_clean answers a refused scheme without touching the network" {
+    provide { std.sys.Process.Test, std.sys.Clock.Fixed } {
+        let line = kasap.mcp_handle_message(
+            "{\"jsonrpc\":\"2.0\",\"id\":11,\"method\":\"tools/call\",\"params\":{\"name\":\"fetch_clean\",\"arguments\":{\"url\":\"file:///etc/passwd\"}}}")
+        assert line.contains("\"isError\":true")
+        assert line.contains("only http:// and https://")
+    }
+}
+
+test "fetch_clean needs a url argument" {
+    provide { std.sys.Process.Test, std.sys.Clock.Fixed } {
+        let line = kasap.mcp_handle_message(
+            "{\"jsonrpc\":\"2.0\",\"id\":12,\"method\":\"tools/call\",\"params\":{\"name\":\"fetch_clean\",\"arguments\":{}}}")
+        assert line.contains("\"isError\":true")
+        assert line.contains("fetch_clean needs a")
+    }
+}
+
+test "fetch_clean over the test process layer reports the empty page, not a crash" {
+    provide { std.sys.Process.Test, std.sys.Clock.Fixed } {
+        let line = kasap.mcp_handle_message(
+            "{\"jsonrpc\":\"2.0\",\"id\":13,\"method\":\"tools/call\",\"params\":{\"name\":\"fetch_clean\",\"arguments\":{\"url\":\"https://example.test/\"}}}")
+        assert line.contains("\"isError\":true")
+        assert line.contains("empty body")
+    }
+}
+
+// ── Transport loop ───────────────────────────────────────────────────────────────────────────
+
+test "the server reads newline-delimited messages and answers each one" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Clock.Fixed, std.sys.Process.Test } {
+        let one = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2024-11-05\"}}"
+        let two = "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}"
+        let three = "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"ping\"}"
+        let four = "{broken"
+        std.sys.Stdio.Capture.feed_text("${one}\n${two}\n${three}\n${four}\n")
+        assert kasap.run_mcp_server() == 0
+        let out = std.sys.Stdio.Capture.stdout_text()?
+        let lines = out.lines()
+        assert lines.len() == 3
+        assert lines[0].contains("\"id\":1")
+        assert lines[0].contains("\"protocolVersion\"")
+        assert lines[1] == "{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{}}"
+        assert lines[2].contains("-32700")
+    }
+}
+
+test "the server keeps a message split across two reads intact" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Clock.Fixed, std.sys.Process.Test } {
+        std.sys.Stdio.Capture.feed_text("{\"jsonrpc\":\"2.0\",\"id\":1,")
+        std.sys.Stdio.Capture.feed_text("\"method\":\"ping\"}\n")
+        assert kasap.run_mcp_server() == 0
+        assert std.sys.Stdio.Capture.stdout_text()? == "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{}}\n"
+    }
+}
+
+test "the server ignores blank lines and stops cleanly at end of input" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Clock.Fixed, std.sys.Process.Test } {
+        std.sys.Stdio.Capture.feed_text("\n\n{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"ping\"}\n\n")
+        assert kasap.run_mcp_server() == 0
+        assert std.sys.Stdio.Capture.stdout_text()? == "{\"jsonrpc\":\"2.0\",\"id\":3,\"result\":{}}\n"
+    }
+}
+
+test "the server with no input writes nothing and exits 0" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Clock.Fixed, std.sys.Process.Test } {
+        assert kasap.run_mcp_server() == 0
+        assert std.sys.Stdio.Capture.stdout_text()? == ""
+    }
+}

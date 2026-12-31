@@ -2,7 +2,7 @@
 
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 [![Built with Blood by @anomalyco](https://img.shields.io/badge/built%20with-Blood%20by%20%40anomalyco-e11d48.svg)](https://github.com/anomalyco/blood)
-[![Tests](https://img.shields.io/badge/tests-75%20passing-brightgreen.svg)](#tests-and-fixture)
+[![Tests](https://img.shields.io/badge/tests-105%20passing-brightgreen.svg)](#tests-and-fixture)
 [![Latest release](https://img.shields.io/github/v/release/ardakaano/kasap?color=2ea44f)](https://github.com/ardakaano/kasap/releases/latest)
 
 **The butcher for noisy context.** *Kasap* is Turkish for *butcher*: it trims the fat from noisy Markdown, HTML dumps, logs, and text before they reach an LLM — in one zero-dependency native binary, written in [Blood](https://blood-lang.org/) by [@anomalyco](https://github.com/anomalyco).
@@ -22,6 +22,7 @@ On the included 110 KB fixture it cuts estimated tokens from **27,562 to 5,830 (
 - [Real benchmark](#real-benchmark)
 - [Why it exists](#why-it-exists)
 - [Usage](#usage)
+- [MCP server mode](#mcp-server-mode)
 - [What the cleaning pipeline does](#what-the-cleaning-pipeline-does)
 - [Statistics format](#statistics-format)
 - [Built with Blood by @anomalyco](#built-with-blood-by-anomalyco-early-pre-alpha)
@@ -31,20 +32,20 @@ On the included 110 KB fixture it cuts estimated tokens from **27,562 to 5,830 (
 
 ## Quick start
 
-### Prebuilt binary — macOS 15+ on Apple Silicon
+### Prebuilt binaries
 
-The [latest release](https://github.com/ardakaano/kasap/releases/latest) ships a single 716 KB arm64 binary, `kasap-macos-arm64`, with a `SHA256SUMS.txt` checksum file.
+The [latest release](https://github.com/ardakaano/kasap/releases/latest) ships `kasap-linux-arm64`, a single arm64 Linux binary, with a `SHA256SUMS.txt` checksum file.
 
 ```sh
-curl -fsSL https://github.com/ardakaano/kasap/releases/latest/download/kasap-macos-arm64 -o kasap-macos-arm64
+curl -fsSL https://github.com/ardakaano/kasap/releases/latest/download/kasap-linux-arm64 -o kasap-linux-arm64
 curl -fsSL https://github.com/ardakaano/kasap/releases/latest/download/SHA256SUMS.txt -o SHA256SUMS.txt
-shasum -a 256 -c SHA256SUMS.txt
-chmod +x kasap-macos-arm64
-mv kasap-macos-arm64 kasap
+sha256sum -c SHA256SUMS.txt
+chmod +x kasap-linux-arm64
+mv kasap-linux-arm64 kasap
 ./kasap --version
 ```
 
-On Linux, verify with `sha256sum -c SHA256SUMS.txt` instead. There is no prebuilt Linux binary yet; build it from source below. Then, optionally:
+macOS 15+ on Apple Silicon has no `v0.2.0` asset: Blood 0.0.26 links Mach-O against the Apple SDK, so the macOS binary is built on a Mac with one command (`blood test && blood build`, below) rather than cross-linked. The `v0.1.0` release still carries `kasap-macos-arm64` for the pre-MCP CLI. Then, optionally:
 
 ```sh
 mkdir -p "$HOME/.local/bin"
@@ -164,7 +165,7 @@ With no `FILE`, or when a file operand is `-`, input is read from stdin. Multipl
 | `--[no-]dedupe` | dedupe on | Drop later occurrences of identical non-empty lines that appear 3 or more times. Use `--no-dedupe` to keep every occurrence. |
 | `--max-tokens <N>` | no cap | Hard cap on estimated output tokens. When truncation is needed, cut at a line boundary and append `[truncated]`. |
 | `-h, --help` | — | Print help. |
-| `-V, --version` | — | Print the version (`0.1.0`). |
+| `-V, --version` | — | Print the version (`0.2.0`). |
 
 `--max-tokens` operates on the post-cleaning text. The estimate is `characters / 4` (integer division, so 4 characters ≈ 1 token). If the cleaned text already fits, nothing is added. If truncation is needed, the marker `[truncated]` plus its newline is counted against the cap; a cap of 0, 1, or 2 tokens cannot fit the marker, so such a truncating request produces empty output.
 
@@ -191,6 +192,96 @@ kasap part1.md part2.md part3.md > combined.md
 
 # Read stdin explicitly
 printf '# Title\n\n![hero](hero.png)\n' | kasap -
+```
+
+## MCP server mode
+
+`kasap mcp` runs as a [Model Context Protocol](https://modelcontextprotocol.io/) server on stdin and stdout (newline-delimited JSON-RPC 2.0), so the page your agent just fetched is butchered *before* it reaches the context window.
+
+```sh
+kasap mcp
+```
+
+It implements `initialize`, `tools/list` and `tools/call`, with two tools:
+
+| Tool | Input | What it does |
+| --- | --- | --- |
+| `clean` | `text` (required), `keep_images`, `keep_links`, `dedupe`, `max_tokens` | Runs the same cleaning pipeline as the CLI on text you already have. No network. |
+| `fetch_clean` | `url` (required), `keep_images`, `keep_links`, `dedupe`, `max_tokens` | Fetches an `http://` or `https://` page, then cleans the body. |
+
+Both answer with three things: the cleaned text as the first content item, a one-line stats summary as the second, and the same numbers as `structuredContent` (`chars_before`, `chars_after`, `tokens_before`, `tokens_after`, `tokens_saved`, `bytes_saved`, `saved_percent`, `ms`). Failures (bad URL, curl missing, timeout, empty page) come back as a tool result with `isError: true` and a readable reason, not as a protocol error, so the model can retry or fall back.
+
+### Honest note: `fetch_clean` shells out to `curl`
+
+`fetch_clean` is the only place kasap touches the network, and it does that by running `curl` as a child process:
+
+```sh
+curl -sS -L --compressed --max-time 20 --max-filesize 2000000 \
+  --proto =http,https --proto-redir =http,https \
+  --user-agent "kasap/<version> (+https://github.com/ardakaano/kasap)" -- <url>
+```
+
+- No shell is involved: the URL is one argv entry, and URLs with whitespace, control characters, or a scheme other than `http`/`https` are refused before curl starts, so a URL cannot smuggle curl flags.
+- Two limits, both enforced: 20 seconds (`--max-time`, plus a process timeout that kills curl) and 2 MB (`--max-filesize`).
+- If `curl` is not installed, `fetch_clean` returns an `isError` result that says so. The plain CLI (`kasap file.md`, `cat x | kasap`) still makes no network calls at all.
+
+### OpenCode
+
+Project `opencode.json` (or global `~/.config/opencode/opencode.json`):
+
+```json
+{
+  "$schema": "https://opencode.ai/config.json",
+  "mcp": {
+    "kasap": {
+      "type": "local",
+      "command": ["kasap", "mcp"],
+      "enabled": true
+    }
+  }
+}
+```
+
+### Claude Code
+
+```sh
+claude mcp add kasap -- kasap mcp
+```
+
+Or a `.mcp.json` in the repository root:
+
+```json
+{
+  "mcpServers": {
+    "kasap": {
+      "command": "kasap",
+      "args": ["mcp"]
+    }
+  }
+}
+```
+
+### Cursor
+
+`~/.cursor/mcp.json` for every project, or `.cursor/mcp.json` for one:
+
+```json
+{
+  "mcpServers": {
+    "kasap": {
+      "command": "kasap",
+      "args": ["mcp"]
+    }
+  }
+}
+```
+
+Clients that do not inherit your shell `PATH` need an absolute path: `"command": "/Users/you/.local/bin/kasap"`.
+
+### Try it without a client
+
+```sh
+printf '%s\n' '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"fetch_clean","arguments":{"url":"https://example.com"}}}' | kasap mcp
 ```
 
 ## What the cleaning pipeline does
@@ -244,13 +335,13 @@ Blood is **early pre-alpha**: its own documentation warns that it will change a 
 ## Tests and fixture
 
 ```sh
-blood test            # 75 tests
+blood test            # 105 tests
 blood test --release  # same suite, optimized
 blood check
 blood lint
 ```
 
-The suite in [`kasap_tests.blood`](./kasap_tests.blood) contains 75 tests covering every pipeline rule, CLI parsing (defaults, every flag, invalid values), Unicode character counts, line counts, stats formatting, empty and already-clean input, and in-memory end-to-end runs through stdin, `-o`, multiple files, and `-`. `blood check` reports no errors and `blood lint` reports 0 findings.
+The suite in [`kasap_tests.blood`](./kasap_tests.blood) contains 105 tests covering every pipeline rule, CLI parsing (defaults, every flag, invalid values), Unicode character counts, line counts, stats formatting, empty and already-clean input, in-memory end-to-end runs through stdin, `-o`, multiple files and `-`, and the MCP server: the JSON-RPC handshake, `tools/list`, both tools, the URL gate, the curl argv, every `fetch_clean` failure branch, and the stdin loop (split messages, blank lines, parse errors, end of input). `blood check` reports no errors and `blood lint` reports 0 findings.
 
 The benchmark fixture is plain Markdown and can be opened or edited directly: [`fixtures/noisy_pricing.md`](./fixtures/noisy_pricing.md). Its content is fictional (Brightstack Labs), assembled to look like a real scraped pricing page. Regenerate the benchmark numbers on your machine with:
 
@@ -266,7 +357,8 @@ The benchmark fixture is plain Markdown and can be opened or edited directly: [`
 ├── README.md
 ├── package.blood            # package manifest: name, version, entry, no dependencies
 ├── main.blood               # CLI, cleaning pipeline, stats, entry point
-├── kasap_tests.blood        # 75 unit and integration tests
+├── mcp.blood                # MCP server mode: JSON-RPC, clean and fetch_clean, curl runner
+├── kasap_tests.blood        # 105 unit and integration tests
 └── fixtures/
     └── noisy_pricing.md     # 110 KB realistic noisy scraped page
 ```
