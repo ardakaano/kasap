@@ -1,7 +1,7 @@
 /// kasap: the butcher for noisy context — slim Markdown, HTML, logs, and text before an LLM.
 namespace kasap
 
-pub const VERSION: str = "0.1.0"
+pub const VERSION: str = "0.2.0"
 pub const TRUNCATION_MARKER: str = "[truncated]\n"
 
 /// `kasap [OPTIONS] [FILE]...`
@@ -9,8 +9,8 @@ pub const TRUNCATION_MARKER: str = "[truncated]\n"
 @cli.Command(
     name: "kasap",
     about: "The butcher for noisy context: slim Markdown, HTML, logs, and text before an LLM.",
-    version: "0.1.0",
-    after_help: "With no FILE, or with FILE as -, input is read from stdin.\nExamples:\n  cat scraped.md | kasap --stats\n  kasap -o clean.md ./fixtures/noisy_pricing.md\n  kasap --max-tokens 800 --keep-links page.html",
+    version: "0.2.0",
+    after_help: "With no FILE, or with FILE as -, input is read from stdin.\nSubcommand:\n  kasap mcp      Run as an MCP server on stdin/stdout (tools: clean, fetch_clean)\nExamples:\n  cat scraped.md | kasap --stats\n  kasap -o clean.md ./fixtures/noisy_pricing.md\n  kasap --max-tokens 800 --keep-links page.html",
 )
 pub struct Args {
     /// Write cleaned text to PATH instead of stdout
@@ -1009,9 +1009,13 @@ pub fn run_cli(args: Args) -> u8
 }
 
 /// Program entry: parse argv, run, and report I/O or usage failures cleanly.
-pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock } {
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Process } {
     try {
-        let args = cli.parse_versioned<Args>("kasap", VERSION, std.os.args())?
+        let argv = std.os.args()
+        if is_mcp_invocation(argv) {
+            return run_mcp_server()
+        }
+        let args = cli.parse_versioned<Args>("kasap", VERSION, argv)?
         run_cli(args)?
     } catch {
         std.sys.IoError { path, .. } => {

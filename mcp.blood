@@ -1,0 +1,531 @@
+/// `kasap mcp`: an MCP (Model Context Protocol) server on stdin/stdout, so a model's page fetch,
+/// search dump or log paste is butchered before it reaches the context window.
+///
+/// Transport is newline-delimited JSON-RPC 2.0 (one message per line). Tools:
+/// `clean` (pure, offline) and `fetch_clean` (the only place kasap touches the network: it shells
+/// out to `curl` with a hard timeout and a page size cap, then cleans the body).
+namespace kasap
+
+pub const MCP_PROTOCOL_VERSION: str = "2024-11-05"
+/// Hard wall-clock budget for one `fetch_clean` call. curl is killed when it is exceeded.
+pub const MCP_FETCH_TIMEOUT_NS: u64 = 20_000_000_000
+/// Largest page `fetch_clean` will read, in bytes.
+pub const MCP_MAX_PAGE_BYTES: u64 = 2_000_000
+/// Largest single JSON-RPC line the server will buffer, in bytes.
+pub const MCP_MAX_MESSAGE_BYTES: u64 = 16_000_000
+/// Longest URL `fetch_clean` accepts.
+pub const MCP_MAX_URL_BYTES: u64 = 2048
+/// The same timeout in whole seconds, for the curl `--max-time` flag.
+pub const MCP_FETCH_TIMEOUT_SECONDS: u64 = 20
+
+// ── JSON glue ────────────────────────────────────────────────────────────────────────────────
+
+/// A JSON string literal for `s`: quoted and escaped by the stdlib encoder.
+pub fn mcp_json_str(s: str) -> str {
+    std.json.encode(s)
+}
+
+/// A JSON-RPC success envelope around an already-serialized `result`.
+pub fn mcp_result_envelope(id_raw: str, result_json: str) -> str {
+    "{\"jsonrpc\":\"2.0\",\"id\":${id_raw},\"result\":${result_json}}\n"
+}
+
+/// A JSON-RPC error envelope: `code` follows the spec (`-32700` parse, `-32601` method, `-32602`
+/// params).
+pub fn mcp_error_envelope(id_raw: str, code: i64, message: str) -> str {
+    "{\"jsonrpc\":\"2.0\",\"id\":${id_raw},\"error\":{\"code\":${code},\"message\":${mcp_json_str(message)}}}\n"
+}
+
+/// One MCP text content item.
+pub fn mcp_text_item(text: str) -> str {
+    "{\"type\":\"text\",\"text\":${mcp_json_str(text)}}"
+}
+
+/// A `tools/call` result that reports a failure to the model instead of the client.
+pub fn mcp_error_result(message: str) -> str {
+    "{\"content\":[${mcp_text_item(message)}],\"isError\":true}"
+}
+
+// ── Statistics ───────────────────────────────────────────────────────────────────────────────
+
+/// Before/after numbers for one clean pass. `ms` is whole milliseconds.
+@derive(Copy)
+pub struct CleanStats {
+    pub chars_before: u64 = 0,
+    pub chars_after: u64 = 0,
+    pub tokens_before: u64 = 0,
+    pub tokens_after: u64 = 0,
+    pub tokens_saved: u64 = 0,
+    pub bytes_saved: u64 = 0,
+    pub ms: u64 = 0,
+}
+
+/// Measure one clean pass. Savings never go negative: a pipeline run that grows the text reports
+/// zero saved rather than a negative number.
+pub fn clean_stats(input: str, output: str, elapsed_ns: u64) -> CleanStats {
+    let chars_before = count_chars(input)
+    let chars_after = count_chars(output)
+    let tokens_before = estimate_tokens(chars_before)
+    let tokens_after = estimate_tokens(chars_after)
+    let bytes_before = input.len()
+    let bytes_after = output.len()
+    CleanStats {
+        chars_before: chars_before,
+        chars_after: chars_after,
+        tokens_before: tokens_before,
+        tokens_after: tokens_after,
+        tokens_saved: if tokens_before > tokens_after { tokens_before - tokens_after } else { 0 },
+        bytes_saved: if bytes_before > bytes_after { bytes_before - bytes_after } else { 0 },
+        ms: elapsed_ns / 1_000_000,
+    }
+}
+
+/// Saved tokens as a percentage with one decimal, in tenths (788 means 78.8%).
+pub fn saved_tenths(st: CleanStats) -> u64 {
+    if st.tokens_before == 0 {
+        return 0
+    }
+    (st.tokens_saved * 1000) / st.tokens_before
+}
+
+/// The stats as a JSON object; `saved_percent` is a JSON number with one decimal.
+pub fn mcp_stats_json(st: CleanStats) -> str {
+    let tenths = saved_tenths(st)
+    let b = std.text.Builder.with_capacity(240)
+    b.push_str("{\"chars_before\":")
+    b.push_u64(st.chars_before)
+    b.push_str(",\"chars_after\":")
+    b.push_u64(st.chars_after)
+    b.push_str(",\"tokens_before\":")
+    b.push_u64(st.tokens_before)
+    b.push_str(",\"tokens_after\":")
+    b.push_u64(st.tokens_after)
+    b.push_str(",\"tokens_saved\":")
+    b.push_u64(st.tokens_saved)
+    b.push_str(",\"bytes_saved\":")
+    b.push_u64(st.bytes_saved)
+    b.push_str(",\"saved_percent\":")
+    b.push_u64(tenths / 10)
+    b.push_byte('.')
+    b.push_u64(tenths % 10)
+    b.push_str(",\"ms\":")
+    b.push_u64(st.ms)
+    b.push_byte('}')
+    b.finish()
+}
+
+/// The one-line human summary that rides along as the second text content item.
+pub fn mcp_stats_line(st: CleanStats) -> str {
+    let tenths = saved_tenths(st)
+    let whole = tenths / 10
+    let frac = tenths % 10
+    "kasap: ${st.tokens_before} -> ${st.tokens_after} tokens (${whole}.${frac}% saved), ${st.chars_before} -> ${st.chars_after} chars, ${st.ms} ms"
+}
+
+/// Build the full `tools/call` result for already-cleaned text: the cleaned text, the stats line,
+/// and the same numbers as `structuredContent`.
+pub fn mcp_clean_payload(input: str, cleaned: str, elapsed_ns: u64) -> str {
+    let st = clean_stats(input, cleaned, elapsed_ns)
+    let b = std.text.Builder.with_capacity(cleaned.len() + 640)
+    b.push_str("{\"content\":[")
+    b.push_str(mcp_text_item(cleaned))
+    b.push_str(",")
+    b.push_str(mcp_text_item(mcp_stats_line(st)))
+    b.push_str("],\"structuredContent\":")
+    b.push_str(mcp_stats_json(st))
+    b.push_str(",\"isError\":false}")
+    b.finish()
+}
+
+// ── Tool schemas ─────────────────────────────────────────────────────────────────────────────
+
+fn mcp_clean_schema() -> str {
+    let b = std.text.Builder.with_capacity(760)
+    b.push_str("{\"type\":\"object\",\"properties\":{")
+    b.push_str("\"text\":{\"type\":\"string\",\"description\":\"Noisy Markdown, HTML, log or text to clean.\"},")
+    b.push_str("\"keep_images\":{\"type\":\"boolean\",\"description\":\"Keep Markdown images instead of stripping them.\"},")
+    b.push_str("\"keep_links\":{\"type\":\"boolean\",\"description\":\"Keep Markdown link URLs. utm_* tracking params are still removed.\"},")
+    b.push_str("\"dedupe\":{\"type\":\"boolean\",\"description\":\"Remove repeated lines that appear 3 or more times. Defaults to true.\"},")
+    b.push_str("\"max_tokens\":{\"type\":\"integer\",\"minimum\":0,\"description\":\"Hard cap on estimated output tokens, cut at a line boundary with a [truncated] marker.\"}")
+    b.push_str("},\"required\":[\"text\"]}")
+    b.finish()
+}
+
+fn mcp_fetch_schema() -> str {
+    let b = std.text.Builder.with_capacity(420)
+    b.push_str("{\"type\":\"object\",\"properties\":{")
+    b.push_str("\"url\":{\"type\":\"string\",\"description\":\"http:// or https:// page to fetch and clean. HTTPS is recommended.\"},")
+    b.push_str("\"keep_images\":{\"type\":\"boolean\",\"description\":\"Keep Markdown images instead of stripping them.\"},")
+    b.push_str("\"keep_links\":{\"type\":\"boolean\",\"description\":\"Keep Markdown link URLs. utm_* tracking params are still removed.\"},")
+    b.push_str("\"dedupe\":{\"type\":\"boolean\",\"description\":\"Remove repeated lines that appear 3 or more times. Defaults to true.\"},")
+    b.push_str("\"max_tokens\":{\"type\":\"integer\",\"minimum\":0,\"description\":\"Hard cap on estimated output tokens.\"}")
+    b.push_str("},\"required\":[\"url\"]}")
+    b.finish()
+}
+
+/// The `tools/list` result: both tools with their input schemas.
+pub fn mcp_tools_json() -> str {
+    let b = std.text.Builder.with_capacity(2600)
+    b.push_str("{\"tools\":[{\"name\":\"clean\",\"description\":\"Clean noisy Markdown, HTML, logs or text before it reaches the context window: strips scripts, styles, inline SVG, HTML comments and tags, base64 data URIs, tracking links, Markdown images and repeated nav or footer boilerplate, then reports the tokens it saved.\",\"inputSchema\":")
+    b.push_str(mcp_clean_schema())
+    b.push_str("},{\"name\":\"fetch_clean\",\"description\":\"Fetch an http or https page with curl, then run the same cleaning pipeline on the body. The only tool that uses the network. Returns the cleaned page and the tokens it saved.\",\"inputSchema\":")
+    b.push_str(mcp_fetch_schema())
+    b.push_str("}]}")
+    b.finish()
+}
+
+// ── initialize ───────────────────────────────────────────────────────────────────────────────
+
+/// The `initialize` result. A client that asks for a protocol version gets its own version echoed
+/// back, so newer clients do not have to downgrade; anything else gets this server's version.
+pub fn mcp_initialize_result(requested_version: str) -> str {
+    let version = if requested_version.is_empty() { MCP_PROTOCOL_VERSION } else { requested_version }
+    let b = std.text.Builder.with_capacity(320)
+    b.push_str("{\"protocolVersion\":")
+    b.push_str(mcp_json_str(version))
+    b.push_str(",\"capabilities\":{\"tools\":{\"listChanged\":false}},\"serverInfo\":{\"name\":\"kasap\",\"version\":")
+    b.push_str(mcp_json_str(VERSION))
+    b.push_str("},\"instructions\":\"kasap butchers noisy context. Call fetch_clean on a URL, or clean on text you already have, before you paste a page into your reasoning.\"}")
+    b.finish()
+}
+
+// ── URL checks and the curl command ──────────────────────────────────────────────────────────
+
+fn mcp_starts_ci(s: str, lower_literal: str) -> bool {
+    if s.len() < lower_literal.len() {
+        return false
+    }
+    let i: u64 = 0
+    while i < lower_literal.len() {
+        let b = s.byte(i)
+        let low = if b >= 'A' && b <= 'Z' { b + 32u8 } else { b }
+        if low != lower_literal.byte(i) {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+/// Empty when `url` can be fetched, otherwise the reason it cannot. Only http and https pass;
+/// whitespace and control characters are refused so a URL can never smuggle curl flags.
+pub fn mcp_url_problem(url: str) -> str {
+    if url.is_empty() {
+        return "url is empty"
+    }
+    if url.len() > MCP_MAX_URL_BYTES {
+        return "url is longer than ${MCP_MAX_URL_BYTES} bytes"
+    }
+    if !mcp_starts_ci(url, "http://") && !mcp_starts_ci(url, "https://") {
+        return "only http:// and https:// urls are allowed"
+    }
+    let data: [u8] = url
+    for b in data {
+        if b <= 32u8 || b == 127u8 {
+            return "url contains whitespace or control characters"
+        }
+    }
+    ""
+}
+
+/// The exact argv `fetch_clean` runs. Kept in one place so tests can pin the flags: no shell, a
+/// hard wall-clock cap, a page size cap, and http/https only.
+pub fn mcp_fetch_argv(url: str) -> Vec<str> {
+    let argv: Vec<str> = ["curl"]
+    argv.push("-sS")
+    argv.push("-L")
+    argv.push("--compressed")
+    argv.push("--max-time")
+    argv.push("${MCP_FETCH_TIMEOUT_SECONDS}")
+    argv.push("--max-filesize")
+    argv.push("${MCP_MAX_PAGE_BYTES}")
+    argv.push("--proto")
+    argv.push("=http,https")
+    argv.push("--proto-redir")
+    argv.push("=http,https")
+    argv.push("--user-agent")
+    argv.push("kasap/${VERSION} (+https://github.com/ardakaano/kasap)")
+    argv.push("--")
+    argv.push(url.clone())
+    argv
+}
+
+/// Trim a curl stderr blob down to one readable line for an error message.
+fn mcp_first_line(text: str) -> str {
+    let trimmed = text.trim()
+    let lines = trimmed.lines()
+    if lines.len() == 0 {
+        return ""
+    }
+    let first = lines[0].trim()
+    if first.len() > 240 {
+        return first[0..240].clone()
+    }
+    first
+}
+
+/// Turn one curl run into a `tools/call` result. Pure, so tests cover every branch: a timeout, a
+/// non-zero exit, an empty body all become `isError` results the model can read and retry around.
+pub fn mcp_fetch_payload(
+    url: str,
+    exit_code: i64,
+    body: str,
+    stderr_text: str,
+    timed_out: bool,
+    elapsed_ns: u64,
+    opts: Options,
+) -> str {
+    if timed_out {
+        return mcp_error_result("fetch timed out after ${MCP_FETCH_TIMEOUT_SECONDS} s: ${url}")
+    }
+    if exit_code != 0 {
+        let detail = mcp_first_line(stderr_text)
+        if detail.is_empty() {
+            return mcp_error_result("curl exited with code ${exit_code} while fetching ${url}")
+        }
+        return mcp_error_result("curl exited with code ${exit_code} while fetching ${url}: ${detail}")
+    }
+    if body.is_empty() {
+        return mcp_error_result("the page at ${url} returned an empty body")
+    }
+    mcp_clean_payload(body, clean_with(body, opts), elapsed_ns)
+}
+
+/// Fetch `url` with curl and clean the body. This is the only network use in kasap; the plain CLI
+/// never reaches it.
+pub fn mcp_fetch_clean_payload_fetch(url: str, opts: Options, elapsed_ns: u64) -> str
+    needs { std.sys.Process }
+{
+    let problem = mcp_url_problem(url)
+    if !problem.is_empty() {
+        return mcp_error_result(problem)
+    }
+    let cmd = std.sys.argv_command(mcp_fetch_argv(url))
+    cmd.stdout = std.sys.Stream.Capture
+    cmd.stderr = std.sys.Stream.Capture
+    cmd.timeout_ns = MCP_FETCH_TIMEOUT_NS
+    let run = try {
+        std.sys.Process.run_status(cmd)?
+    } catch {
+        std.sys.IoError { .. } => return mcp_error_result("could not start curl: is it installed and on PATH?"),
+    }
+    let code = match run.status {
+        std.sys.Exit.Code(c) => c.to_i64(),
+        _ => -1i64,
+    }
+    mcp_fetch_payload(url, code, run.stdout, run.stderr, run.timed_out, elapsed_ns, opts)
+}
+
+// ── Request parsing ──────────────────────────────────────────────────────────────────────────
+
+/// The fields kasap needs from one JSON-RPC line.
+pub struct McpRequest {
+    pub id_raw: str = "null",
+    pub has_id: bool = false,
+    pub method: str = "",
+    pub tool: str = "",
+    pub text: str = "",
+    pub url: str = "",
+    pub keep_images: bool = false,
+    pub keep_links: bool = false,
+    pub dedupe: bool = true,
+    pub max_tokens: Option<u64> = .None,
+    pub protocol_version: str = "",
+}
+
+fn mcp_take_str(c: std.json.Cursor, key: str) -> str fails { std.json.Bad } {
+    match c.opt_str(key)? {
+        .Some(v) => v,
+        .None => "",
+    }
+}
+
+fn mcp_take_bool(c: std.json.Cursor, key: str, fallback: bool) -> bool fails { std.json.Bad } {
+    match c.opt_bool(key)? {
+        .Some(v) => v,
+        .None => fallback,
+    }
+}
+
+/// Parse one JSON-RPC line. Raises on anything that is not valid JSON, which the caller answers
+/// with `-32700`.
+pub fn mcp_parse_request(line: str) -> McpRequest fails { std.json.Bad, std.Malformed } {
+    let req = McpRequest {}
+    let src = std.bytes.of_str(line)
+    let c = std.json.Cursor.new(src)
+    req.method = mcp_take_str(c, "method")?
+    match c.opt_field("id")? {
+        .Some(idc) => {
+            req.has_id = true
+            let raw = idc.raw()?
+            req.id_raw = std.text.from_utf8(raw.to_vec())?
+        },
+        .None => {
+            req.has_id = false
+            req.id_raw = "null"
+        },
+    }
+    match c.opt_field("params")? {
+        .Some(p) => {
+            req.tool = mcp_take_str(p, "name")?
+            req.protocol_version = mcp_take_str(p, "protocolVersion")?
+            match p.opt_field("arguments")? {
+                .Some(a) => {
+                    req.text = mcp_take_str(a, "text")?
+                    req.url = mcp_take_str(a, "url")?
+                    req.keep_images = mcp_take_bool(a, "keep_images", false)?
+                    req.keep_links = mcp_take_bool(a, "keep_links", false)?
+                    req.dedupe = mcp_take_bool(a, "dedupe", true)?
+                    req.max_tokens = a.opt_u64("max_tokens")?
+                },
+                .None => {},
+            }
+        },
+        .None => {},
+    }
+    req
+}
+
+/// The `Options` a tool call asked for.
+pub fn mcp_options_of(req: McpRequest) -> Options {
+    Options {
+        keep_images: req.keep_images,
+        keep_links: req.keep_links,
+        dedupe: req.dedupe,
+        max_tokens: req.max_tokens,
+    }
+}
+
+// ── Dispatch ─────────────────────────────────────────────────────────────────────────────────
+
+/// Answer one JSON-RPC line with one JSON-RPC line. An empty result means "send nothing": the
+/// message was a notification, which by spec has no reply.
+pub fn mcp_handle_message(line: str) -> str needs { std.sys.Process, std.sys.Clock } {
+    let trimmed = line.trim()
+    if trimmed.is_empty() {
+        return ""
+    }
+    let req = try {
+        mcp_parse_request(trimmed)?
+    } catch {
+        std.json.Bad { .. } => return mcp_error_envelope("null", -32700, "parse error: not valid JSON"),
+        std.Malformed { .. } => return mcp_error_envelope("null", -32700, "parse error: not valid UTF-8"),
+    }
+    if !req.has_id {
+        // notifications/initialized, notifications/cancelled, notifications/progress: no reply.
+        return ""
+    }
+    if req.method == "initialize" {
+        return mcp_result_envelope(req.id_raw, mcp_initialize_result(req.protocol_version))
+    }
+    if req.method == "ping" {
+        return mcp_result_envelope(req.id_raw, "{}")
+    }
+    if req.method == "tools/list" {
+        return mcp_result_envelope(req.id_raw, mcp_tools_json())
+    }
+    if req.method == "tools/call" {
+        let opts = mcp_options_of(req)
+        if req.tool == "clean" {
+            if req.text.is_empty() {
+                return mcp_result_envelope(req.id_raw,
+                    mcp_error_result("clean needs a non-empty \"text\" argument"))
+            }
+            let timer = std.time.Timer.start()
+            let elapsed = timer.elapsed_ns()
+            let payload = mcp_clean_payload(req.text, clean_with(req.text, opts), elapsed)
+            return mcp_result_envelope(req.id_raw, payload)
+        }
+        if req.tool == "fetch_clean" {
+            if req.url.is_empty() {
+                return mcp_result_envelope(req.id_raw,
+                    mcp_error_result("fetch_clean needs a \"url\" argument"))
+            }
+            let timer = std.time.Timer.start()
+            let problem = mcp_url_problem(req.url)
+            if !problem.is_empty() {
+                return mcp_result_envelope(req.id_raw, mcp_error_result(problem))
+            }
+            let payload = mcp_fetch_clean_payload_fetch(req.url, opts, timer.elapsed_ns())
+            return mcp_result_envelope(req.id_raw, payload)
+        }
+        return mcp_error_envelope(req.id_raw, -32602, "unknown tool: ${req.tool}")
+    }
+    mcp_error_envelope(req.id_raw, -32601, "unknown method: ${req.method}")
+}
+
+// ── Transport loop ───────────────────────────────────────────────────────────────────────────
+
+/// True when argv asks for the MCP server (`kasap mcp`). `std.os.args()` omits the program name, so
+/// the subcommand is argument 0. Every other argv stays with the plain CLI.
+pub fn is_mcp_invocation(argv: Vec<str>) -> bool {
+    argv.len() >= 1 && argv[0] == "mcp"
+}
+
+/// Serve MCP on stdin/stdout until the client closes stdin. One JSON-RPC message per line.
+pub fn run_mcp_server() -> u8 needs { std.sys.Stdio, std.sys.Process, std.sys.Clock } {
+    let pending = std.bytes.Bytes.new()
+    let chunk = std.bytes.Bytes.new()
+    while true {
+        chunk.clear()
+        let got = try {
+            std.sys.Stdio.read_in(mut chunk)?
+        } catch {
+            std.sys.IoError { .. } => break,
+        }
+        if got == 0 {
+            break
+        }
+        pending.push_bytes(chunk.view_of())
+        while true {
+            let data = pending.view_of()
+            let nl = std.bytes.find_byte(data, 0, data.len(), '\n')
+            if nl >= data.len() {
+                break
+            }
+            let response = try_text_or_parse_error(data[0..nl])
+            if !response.is_empty() {
+                let wrote = try {
+                    std.sys.Stdio.write_out(std.bytes.of_str(response))?
+                    true
+                } catch {
+                    std.sys.IoError { .. } => false,
+                }
+                if !wrote {
+                    return 0
+                }
+            }
+            let rest = data[nl + 1..data.len()]
+            let next = std.bytes.Bytes.new()
+            next.push_bytes(rest)
+            pending.clear()
+            pending.push_bytes(next.view_of())
+        }
+        if pending.len() > MCP_MAX_MESSAGE_BYTES {
+            pending.clear()
+            let response = mcp_error_envelope("null", -32700,
+                "message is larger than ${MCP_MAX_MESSAGE_BYTES} bytes")
+            let wrote = try {
+                std.sys.Stdio.write_out(std.bytes.of_str(response))?
+                true
+            } catch {
+                std.sys.IoError { .. } => false,
+            }
+            if !wrote {
+                return 0
+            }
+        }
+    }
+    0
+}
+
+/// Decode one line as UTF-8 and answer it, or answer with a parse error when the bytes are not
+/// UTF-8 at all.
+fn try_text_or_parse_error(line_bytes: [u8]) -> str needs { std.sys.Process, std.sys.Clock } {
+    let line = try {
+        std.text.from_utf8_slice(line_bytes)?
+    } catch {
+        std.Malformed { .. } => return mcp_error_envelope("null", -32700, "parse error: not valid UTF-8"),
+    }
+    mcp_handle_message(line)
+}
